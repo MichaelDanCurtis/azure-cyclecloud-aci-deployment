@@ -1,0 +1,84 @@
+name: Deploy Azure CycleCloud to Container Instances
+
+on:
+  push:
+    branches: [ main, develop ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+env:
+  RESOURCE_GROUP: rg-cyclecloud-aci
+  CONTAINER_GROUP_NAME: cg-cyclecloud
+  STORAGE_ACCOUNT_NAME: stcycleclouddata
+  FILE_SHARE_NAME: cyclecloud-data
+
+jobs:
+  deploy-cyclecloud:
+    runs-on: ubuntu-latest
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Login to Azure
+      uses: azure/login@v1
+      with:
+        creds: ${{ secrets.AZURE_CREDENTIALS }}
+
+    - name: Create Storage Account and File Share
+      run: |
+        # Create storage account if it doesn't exist
+        if ! az storage account show --name ${{ env.STORAGE_ACCOUNT_NAME }} --resource-group ${{ env.RESOURCE_GROUP }} &>/dev/null; then
+          echo "Creating storage account..."
+          az storage account create \
+            --name ${{ env.STORAGE_ACCOUNT_NAME }} \
+            --resource-group ${{ env.RESOURCE_GROUP }} \
+            --location "East US" \
+            --sku Standard_LRS \
+            --kind StorageV2
+        fi
+        
+        # Get storage account key
+        STORAGE_KEY=$(az storage account keys list \
+          --account-name ${{ env.STORAGE_ACCOUNT_NAME }} \
+          --resource-group ${{ env.RESOURCE_GROUP }} \
+          --query '[0].value' --output tsv)
+        
+        # Create file share if it doesn't exist
+        if ! az storage share show --name ${{ env.FILE_SHARE_NAME }} --account-name ${{ env.STORAGE_ACCOUNT_NAME }} --account-key "$STORAGE_KEY" &>/dev/null; then
+          echo "Creating file share..."
+          az storage share create \
+            --name ${{ env.FILE_SHARE_NAME }} \
+            --account-name ${{ env.STORAGE_ACCOUNT_NAME }} \
+            --account-key "$STORAGE_KEY" \
+            --quota 100
+        fi
+        
+        echo "STORAGE_KEY=$STORAGE_KEY" >> $GITHUB_ENV
+
+    - name: Deploy Azure CycleCloud to Container Instances
+      run: |
+        DNS_NAME="cyclecloud-$(echo $GITHUB_SHA | cut -c1-8)"
+        
+        az deployment group create \
+          --resource-group ${{ env.RESOURCE_GROUP }} \
+          --template-file azure-templates/aci-template.json \
+          --parameters \
+            containerGroupName=${{ env.CONTAINER_GROUP_NAME }} \
+            dnsNameLabel="$DNS_NAME" \
+            storageAccountName=${{ env.STORAGE_ACCOUNT_NAME }} \
+            storageAccountKey="$STORAGE_KEY" \
+            fileShareName=${{ env.FILE_SHARE_NAME }}
+
+    - name: Get CycleCloud URLs
+      run: |
+        FQDN=$(az container show \
+          --resource-group ${{ env.RESOURCE_GROUP }} \
+          --name ${{ env.CONTAINER_GROUP_NAME }} \
+          --query ipAddress.fqdn --output tsv)
+        
+        echo "🚀 Azure CycleCloud Deployment Complete!"
+        echo "📍 HTTP URL: http://$FQDN"
+        echo "🔒 HTTPS URL: https://$FQDN"
+        echo "⏳ Please wait 2-3 minutes for CycleCloud to fully initialize"
