@@ -1,0 +1,205 @@
+name: Create Azure Container Registry (HPC-ACR-001) with Private Endpoint
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "Select deployment environment"
+        type: environment
+        required: true
+      location:
+        description: "Azure region (overrides repository variable LOCATION if provided)"
+        required: false
+        default: "eastus"
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  ACR_NAME: hpcacr001
+  PRIVATE_ENDPOINT_NAME: pe-hpcacr001
+  PRIVATE_DNS_ZONE: privatelink.azurecr.io
+  PRIVATE_DNS_LINK_NAME: acr-dnslink
+  RG_DEV: rg-cyclecloud-dev
+  RG_STAGING: rg-cyclecloud-staging
+  RG_PROD: rg-cyclecloud-prod
+
+jobs:
+  create-acr:
+    name: Provision ACR and Private Endpoint
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    outputs:
+      ACR_URL: ${{ steps.set-outputs.outputs.acr_url }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Azure Login (OIDC)
+        id: azure_login_oidc
+        uses: azure/login@v1
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+        if: ${{ vars.AZURE_CLIENT_ID != '' && vars.AZURE_TENANT_ID != '' && vars.AZURE_SUBSCRIPTION_ID != '' }}
+
+      - name: Azure Login (Credentials Fallback)
+        uses: azure/login@v1
+        with:
+          creds: ${{ secrets.AZURE_CREDENTIALS }}
+        if: ${{ steps.azure_login_oidc.outcome != 'success' && secrets.AZURE_CREDENTIALS != '' }}
+
+      - name: Resolve Resource Group
+        id: resolve-rg
+        shell: bash
+        run: |
+          set -euo pipefail
+          ENV_RAW="${{ inputs.environment }}"
+          ENV_UPPER=$(echo "$ENV_RAW" | tr '[:lower:]' '[:upper:]')
+          RG_FALLBACK_VAR="RG_${ENV_UPPER}"
+          FALLBACK_RG=${!RG_FALLBACK_VAR:-}
+          if [ -n "${{ vars.RESOURCE_GROUP }}" ]; then
+            RG="${{ vars.RESOURCE_GROUP }}"
+          else
+            case "$ENV_UPPER" in
+              DEV) RG=${{ env.RG_DEV }} ;;
+              STAGING) RG=${{ env.RG_STAGING }} ;;
+              PROD|PRODUCTION) RG=${{ env.RG_PROD }} ;;
+              *) RG=$FALLBACK_RG ;;
+            esac
+          fi
+          if [ -z "$RG" ]; then
+            echo "::error::Could not determine Resource Group for environment $ENV_RAW." >&2
+            exit 1
+          fi
+          echo "RESOURCE_GROUP=$RG" >> $GITHUB_ENV
+          echo "Resolved Resource Group: $RG"
+
+      - name: Resolve Network Inputs
+        id: resolve-net
+        shell: bash
+        run: |
+          set -euo pipefail
+          LOCATION_INPUT="${{ inputs.location }}"
+          LOCATION_VAR="${{ vars.LOCATION }}"
+          if [ -n "$LOCATION_INPUT" ]; then
+            LOCATION="$LOCATION_INPUT"
+          elif [ -n "$LOCATION_VAR" ]; then
+            LOCATION="$LOCATION_VAR"
+          else
+            LOCATION="eastus"
+          fi
+          if [ -z "${{ vars.VNET_NAME }}" ] || [ -z "${{ vars.SUBNET_NAME }}" ]; then
+            echo "::error::Repository variables VNET_NAME and SUBNET_NAME must be set." >&2
+            exit 1
+          fi
+          echo "LOCATION=$LOCATION" >> $GITHUB_ENV
+          echo "VNET_NAME=${{ vars.VNET_NAME }}" >> $GITHUB_ENV
+          echo "SUBNET_NAME=${{ vars.SUBNET_NAME }}" >> $GITHUB_ENV
+          echo "Using LOCATION=$LOCATION VNET=${{ vars.VNET_NAME }} SUBNET=${{ vars.SUBNET_NAME }}"
+
+      - name: Create Resource Group (idempotent)
+        shell: bash
+        run: |
+          az group create -n "$RESOURCE_GROUP" -l "$LOCATION" --tags app=cyclecloud component=acr || true
+
+      - name: Create / Update ACR
+        id: create-acr
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Ensuring ACR $ACR_NAME exists (Basic, admin enabled)..."
+          if az acr show -n "$ACR_NAME" -g "$RESOURCE_GROUP" &>/dev/null; then
+            az acr update -n "$ACR_NAME" -g "$RESOURCE_GROUP" --admin-enabled true >/dev/null
+            # NOTE: Private Endpoints require Premium SKU. If using Basic as requested, PE creation will fail.
+          else
+            az acr create -n "$ACR_NAME" -g "$RESOURCE_GROUP" -l "$LOCATION" --sku Basic --admin-enabled true
+          fi
+          LOGIN_SERVER=$(az acr show -n "$ACR_NAME" -g "$RESOURCE_GROUP" --query loginServer -o tsv)
+          echo "ACR_LOGIN_SERVER=$LOGIN_SERVER" >> $GITHUB_ENV
+          echo "ACR login server: $LOGIN_SERVER"
+
+      - name: Create Private Endpoint
+        id: pe
+        shell: bash
+        run: |
+          set -euo pipefail
+          REGISTRY_ID=$(az acr show -n "$ACR_NAME" -g "$RESOURCE_GROUP" --query id -o tsv)
+          if ! az network vnet show -n "$VNET_NAME" -g "$RESOURCE_GROUP" &>/dev/null; then
+            echo "::error::VNet $VNET_NAME not found in $RESOURCE_GROUP." >&2
+            exit 1
+          fi
+          if ! az network vnet subnet show -n "$SUBNET_NAME" -g "$RESOURCE_GROUP" --vnet-name "$VNET_NAME" &>/dev/null; then
+            echo "::error::Subnet $SUBNET_NAME not found in VNet $VNET_NAME." >&2
+            exit 1
+          fi
+          # Warn if SKU is not Premium (PE will fail)
+          SKU=$(az acr show -n "$ACR_NAME" -g "$RESOURCE_GROUP" --query sku.name -o tsv)
+          if [ "$SKU" != "Premium" ]; then
+            echo "::warning::ACR SKU is $SKU; Private Endpoint creation for ACR requires Premium. Consider upgrading (az acr update -n $ACR_NAME --sku Premium)." >&2
+          fi
+          if ! az network private-endpoint show -n "$PRIVATE_ENDPOINT_NAME" -g "$RESOURCE_GROUP" &>/dev/null; then
+            az network private-endpoint create \
+              -g "$RESOURCE_GROUP" \
+              -n "$PRIVATE_ENDPOINT_NAME" \
+              --vnet-name "$VNET_NAME" \
+              --subnet "$SUBNET_NAME" \
+              --private-connection-resource-id "$REGISTRY_ID" \
+              --group-id registry \
+              --connection-name "${PRIVATE_ENDPOINT_NAME}-conn" || true
+          else
+            echo "Private Endpoint $PRIVATE_ENDPOINT_NAME already exists."
+          fi
+
+      - name: Configure Private DNS
+        id: dns
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! az network private-dns zone show -g "$RESOURCE_GROUP" -n "$PRIVATE_DNS_ZONE" &>/dev/null; then
+            az network private-dns zone create -g "$RESOURCE_GROUP" -n "$PRIVATE_DNS_ZONE"
+          fi
+          if ! az network private-dns link vnet show -g "$RESOURCE_GROUP" -z "$PRIVATE_DNS_ZONE" -n "$PRIVATE_DNS_LINK_NAME" &>/dev/null; then
+            VNET_ID=$(az network vnet show -g "$RESOURCE_GROUP" -n "$VNET_NAME" --query id -o tsv)
+            az network private-dns link vnet create -g "$RESOURCE_GROUP" -z "$PRIVATE_DNS_ZONE" -n "$PRIVATE_DNS_LINK_NAME" -v "$VNET_ID" -e false
+          fi
+          PE_IP=$(az network private-endpoint show -n "$PRIVATE_ENDPOINT_NAME" -g "$RESOURCE_GROUP" --query "customDnsConfigs[0].ipAddresses[0]" -o tsv || true)
+          if [ -n "$PE_IP" ]; then
+            HOST_LABEL="$ACR_NAME"
+            if ! az network private-dns record-set a show -g "$RESOURCE_GROUP" -z "$PRIVATE_DNS_ZONE" -n "$HOST_LABEL" &>/dev/null; then
+              az network private-dns record-set a create -g "$RESOURCE_GROUP" -z "$PRIVATE_DNS_ZONE" -n "$HOST_LABEL" --ttl 300
+            fi
+            if ! az network private-dns record-set a show -g "$RESOURCE_GROUP" -z "$PRIVATE_DNS_ZONE" -n "$HOST_LABEL" --query "arecords[?ipv4Address=='$PE_IP']" -o tsv | grep -q "$PE_IP"; then
+              az network private-dns record-set a add-record -g "$RESOURCE_GROUP" -z "$PRIVATE_DNS_ZONE" -n "$HOST_LABEL" -a "$PE_IP"
+            fi
+            echo "Created/updated DNS A record: $HOST_LABEL.$PRIVATE_DNS_ZONE -> $PE_IP"
+          else
+            echo "::warning::Private Endpoint IP not yet available; DNS A record skipped." >&2
+          fi
+
+      - name: Set Outputs
+        id: set-outputs
+        shell: bash
+        run: |
+          LOGIN_SERVER=${ACR_LOGIN_SERVER:-$(az acr show -n "$ACR_NAME" -g "$RESOURCE_GROUP" --query loginServer -o tsv)}
+          echo "acr_url=$LOGIN_SERVER" >> $GITHUB_OUTPUT
+          echo "ACR_URL=$LOGIN_SERVER" >> $GITHUB_ENV
+          echo "ACR URL: $LOGIN_SERVER"
+
+      - name: Summary
+        shell: bash
+        run: |
+          echo "ACR Name: $ACR_NAME" >> $GITHUB_STEP_SUMMARY
+          echo "ACR URL: $ACR_URL" >> $GITHUB_STEP_SUMMARY
+          echo "Resource Group: $RESOURCE_GROUP" >> $GITHUB_STEP_SUMMARY
+          echo "Environment: ${{ inputs.environment }}" >> $GITHUB_STEP_SUMMARY
+          echo "Location: $LOCATION" >> $GITHUB_STEP_SUMMARY
+          echo "Private Endpoint: $PRIVATE_ENDPOINT_NAME" >> $GITHUB_STEP_SUMMARY
+          echo "Private DNS Zone: $PRIVATE_DNS_ZONE" >> $GITHUB_STEP_SUMMARY
+
+# Notes:
+# - Private Endpoints for ACR require Premium SKU. The workflow keeps requested Basic SKU but warns and allows PE step to attempt (will fail) unless upgraded.
+# - To enforce Premium automatically, change --sku Basic to --sku Premium above.
+# - Ensure repository variables: AZURE_CLIENT_ID, AZURE_TENANT_ID, AZURE_SUBSCRIPTION_ID (or secret AZURE_CREDENTIALS), VNET_NAME, SUBNET_NAME, optional LOCATION.
